@@ -1,0 +1,144 @@
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <Adafruit_AHTX0.h>
+
+const int pinServo = 13;        
+const int pinLedEstado = 32;    
+const int pinBotonPuerta = 25;
+const int pinBotonMotor = 26;
+const int pinLedMotor = 14;     
+const int pinLedAlarma = 12;    
+   
+
+Servo servoPuerta;
+Adafruit_AHTX0 aht; 
+
+// ---ESTADOS---
+bool puertaAbierta = false;       
+bool estadoDeseadoMotor = false;  
+bool motorPorTemperatura = false; 
+
+// --- EMPORIZADORES---
+unsigned long tiempoApertura = 0;
+const unsigned long tiempoPrudente = 5000; 
+bool alarmaActivada = false;
+
+unsigned long ultimoTiempoSensor = 0;
+const unsigned long intervaloSensor = 2000; 
+
+// ---ANTIRREBOTE---
+unsigned long ultimoTiempoRebotePuerta = 0;
+unsigned long ultimoTiempoReboteMotor = 0;
+const unsigned long tiempoRebote = 50;
+bool estadoAnteriorPuerta = HIGH; 
+bool estadoAnteriorMotor = HIGH;
+
+void actualizarMotor() {
+  if (puertaAbierta) {
+    digitalWrite(pinLedMotor, LOW); 
+  } else {
+    if (estadoDeseadoMotor || motorPorTemperatura) {
+      digitalWrite(pinLedMotor, HIGH);
+    } else {
+      digitalWrite(pinLedMotor, LOW);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  if (!aht.begin()) {
+    Serial.println("¡Error! No se encontró el AHT10. Revisa los cables.");
+  } else {
+    Serial.println("AHT10 detectado correctamente.");
+  }
+
+  servoPuerta.attach(pinServo);
+  servoPuerta.write(0);
+
+  pinMode(pinLedMotor, OUTPUT);
+  pinMode(pinLedAlarma, OUTPUT);
+  pinMode(pinLedEstado, OUTPUT);
+
+  
+  pinMode(pinBotonPuerta, INPUT_PULLUP);
+  pinMode(pinBotonMotor, INPUT_PULLUP);
+
+  digitalWrite(pinLedMotor, LOW);
+  digitalWrite(pinLedAlarma, LOW);
+  digitalWrite(pinLedEstado, LOW);
+
+}
+
+void loop() {
+  unsigned long tiempoActual = millis();
+
+  // 1. LECTURA DEL SENSOR AHT10 
+  if (tiempoActual - ultimoTiempoSensor >= intervaloSensor) {
+    sensors_event_t humedad, temp;
+    aht.getEvent(&humedad, &temp); 
+    Serial.print("Temperatura: "); Serial.print(temp.temperature); Serial.println(" °C");
+    Serial.print("Humedad: "); Serial.print(humedad.relative_humidity); Serial.println(" %");
+    if (temp.temperature > 30.0) {
+      motorPorTemperatura = true;
+      digitalWrite(pinLedAlarma, HIGH); 
+    } else {
+      motorPorTemperatura = false;
+      digitalWrite(pinLedAlarma, LOW); 
+    }
+    
+    actualizarMotor();
+    ultimoTiempoSensor = tiempoActual;
+  }
+
+  // 2. LECTURA DEL BOTÓN DE LA PUERTA (SERVO)
+  bool lecturaActualPuerta = digitalRead(pinBotonPuerta);
+  if (lecturaActualPuerta == LOW && estadoAnteriorPuerta == HIGH) {
+    if ((tiempoActual - ultimoTiempoRebotePuerta) > tiempoRebote) {
+      puertaAbierta = !puertaAbierta;
+
+      if (puertaAbierta) {
+        servoPuerta.write(180);
+        digitalWrite(pinLedEstado, HIGH); 
+        tiempoApertura = tiempoActual;    
+        Serial.println("Puerta ABIERTA");
+      } else {
+        servoPuerta.write(0);
+        digitalWrite(pinLedEstado, LOW);   
+        digitalWrite(pinLedAlarma, LOW);   
+        alarmaActivada = false;
+        Serial.println("Puerta CERRADA");
+      }
+      actualizarMotor();
+      ultimoTiempoRebotePuerta = tiempoActual;
+    }
+  }
+  estadoAnteriorPuerta = lecturaActualPuerta; 
+
+  // 3. LECTURA DEL BOTÓN DEL MOTOR (MANUAL)
+  bool lecturaActualMotor = digitalRead(pinBotonMotor);
+  
+  if (lecturaActualMotor == LOW && estadoAnteriorMotor == HIGH) {
+    if ((tiempoActual - ultimoTiempoReboteMotor) > tiempoRebote) {
+      if (!puertaAbierta) {
+        estadoDeseadoMotor = !estadoDeseadoMotor;
+        Serial.println(estadoDeseadoMotor ? "Motor MANUAL: ON" : "Motor MANUAL: OFF");
+        actualizarMotor();
+      } else {
+        Serial.println("Bloqueado: Puerta abierta.");
+      }
+      ultimoTiempoReboteMotor = tiempoActual;
+    }
+  }
+  estadoAnteriorMotor = lecturaActualMotor; 
+
+  // 4. TEMPORIZADOR DE ALARMA DE PUERTA
+  if (puertaAbierta && !alarmaActivada) {
+    if ((tiempoActual - tiempoApertura) >= tiempoPrudente) {
+      digitalWrite(pinLedAlarma, HIGH);
+      alarmaActivada = true;
+      Serial.println("Puerta abierta. Sistemas Suspendidos");
+    }
+  }
+}

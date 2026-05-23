@@ -1,144 +1,175 @@
-#include <ESP32Servo.h>
 #include <Wire.h>
 #include <Adafruit_AHTX0.h>
+#include <ESP32Servo.h>
 
-const int pinServo = 13;        
-const int pinLedEstado = 32;    
-const int pinBotonPuerta = 25;
-const int pinBotonMotor = 26;
-const int pinLedMotor = 14;     
-const int pinLedAlarma = 12;    
-   
+// --- DEFINICIÓN DE PINES ---
+const int pinFoco = 18;      
+const int pinMotor = 33;     
+const int pinServo = 13;     
+const int btnCalentar = 27;  
+const int btnEnfriar = 14;   
+const int ledBaja = 32;      
+const int ledAltaError = 25; 
+const int ledManual = 26;    
+const int pinBuzzer = 4;     
 
-Servo servoPuerta;
-Adafruit_AHTX0 aht; 
+// Pines I2C AHT10
+const int sdaPin = 22;
+const int sclPin = 21;
 
-// ---ESTADOS---
-bool puertaAbierta = false;       
-bool estadoDeseadoMotor = false;  
-bool motorPorTemperatura = false; 
+// --- OBJETOS ---
+Adafruit_AHTX0 aht;
+Servo puertaServo;
 
-// --- EMPORIZADORES---
-unsigned long tiempoApertura = 0;
-const unsigned long tiempoPrudente = 5000; 
-bool alarmaActivada = false;
+// --- CONFIGURACIÓN PWM MOTOR---
+const int canalMotor = 4;
+const int freqMotor = 5000;
+const int limitePWM = 180;
 
-unsigned long ultimoTiempoSensor = 0;
-const unsigned long intervaloSensor = 2000; 
+// VARIABLES DE ESTADO 
+enum Modo { AUTO, MANUAL_CALENTAR, MANUAL_ENFRIAR };
+Modo modoActual = AUTO;
 
-// ---ANTIRREBOTE---
-unsigned long ultimoTiempoRebotePuerta = 0;
-unsigned long ultimoTiempoReboteMotor = 0;
-const unsigned long tiempoRebote = 50;
-bool estadoAnteriorPuerta = HIGH; 
-bool estadoAnteriorMotor = HIGH;
+// Variables para botones
+bool estadoBtnCalentarAnterior = HIGH;
+bool estadoBtnEnfriarAnterior = HIGH;
 
-void actualizarMotor() {
-  if (puertaAbierta) {
-    digitalWrite(pinLedMotor, LOW); 
-  } else {
-    if (estadoDeseadoMotor || motorPorTemperatura) {
-      digitalWrite(pinLedMotor, HIGH);
-    } else {
-      digitalWrite(pinLedMotor, LOW);
-    }
-  }
-}
+// Variables para timeout de enfriamiento
+unsigned long tiempoInicioEnfriamiento = 0;
+const unsigned long TIMEOUT_ENFRIAMIENTO = 120000; 
+bool errorEnfriamiento = false;
 
 void setup() {
   Serial.begin(115200);
 
-  if (!aht.begin()) {
-    Serial.println("¡Error! No se encontró el AHT10. Revisa los cables.");
-  } else {
-    Serial.println("AHT10 detectado correctamente.");
-  }
-
-  servoPuerta.attach(pinServo);
-  servoPuerta.write(0);
-
-  pinMode(pinLedMotor, OUTPUT);
-  pinMode(pinLedAlarma, OUTPUT);
-  pinMode(pinLedEstado, OUTPUT);
-
+  // Inicializar pines
+  pinMode(pinFoco, OUTPUT);
+  pinMode(ledBaja, OUTPUT);
+  pinMode(ledAltaError, OUTPUT);
+  pinMode(ledManual, OUTPUT);
+  pinMode(pinBuzzer, OUTPUT);
   
-  pinMode(pinBotonPuerta, INPUT_PULLUP);
-  pinMode(pinBotonMotor, INPUT_PULLUP);
+  // Botones con resistencia pull-up interna
+  pinMode(btnCalentar, INPUT_PULLUP);
+  pinMode(btnEnfriar, INPUT_PULLUP);
 
-  digitalWrite(pinLedMotor, LOW);
-  digitalWrite(pinLedAlarma, LOW);
-  digitalWrite(pinLedEstado, LOW);
+  // Configurar Servo
+  puertaServo.setPeriodHertz(50);
+  puertaServo.attach(pinServo, 500, 2400);
 
+  // Configurar Motor PWM
+  ledcSetup(canalMotor, freqMotor, 8);
+  ledcAttachPin(pinMotor, canalMotor);
+
+  // Inicializar I2C para AHT10 con pines personalizados
+  Wire.begin(sdaPin, sclPin);
+  if (!aht.begin()) {
+    Serial.println("No se encontró el AHT10. Revisa las conexiones.");
+    while (1) delay(10);
+  }
 }
 
 void loop() {
-  unsigned long tiempoActual = millis();
+  // 1. LECTURA DE SENSORES
+  sensors_event_t humedad, temp;
+  aht.getEvent(&humedad, &temp);
+  float t = temp.temperature;
+  Serial.print("Temperatura actual: ");
+  Serial.println(t);
 
-  // 1. LECTURA DEL SENSOR AHT10 
-  if (tiempoActual - ultimoTiempoSensor >= intervaloSensor) {
-    sensors_event_t humedad, temp;
-    aht.getEvent(&humedad, &temp); 
-    Serial.print("Temperatura: "); Serial.print(temp.temperature); Serial.println(" °C");
-    Serial.print("Humedad: "); Serial.print(humedad.relative_humidity); Serial.println(" %");
-    if (temp.temperature > 30.0) {
-      motorPorTemperatura = true;
-      digitalWrite(pinLedAlarma, HIGH); 
-    } else {
-      motorPorTemperatura = false;
-      digitalWrite(pinLedAlarma, LOW); 
-    }
-    
-    actualizarMotor();
-    ultimoTiempoSensor = tiempoActual;
+  // 2. LECTURA DE BOTONES
+  bool btnCalentarActual = digitalRead(btnCalentar);
+  bool btnEnfriarActual = digitalRead(btnEnfriar);
+
+  // Si se presiona Calentar
+  if (btnCalentarActual == LOW && estadoBtnCalentarAnterior == HIGH) {
+    if (modoActual == MANUAL_CALENTAR) modoActual = AUTO; // Alternar
+    else modoActual = MANUAL_CALENTAR;
+    errorEnfriamiento = false; // Resetear errores
+    delay(200); // Anti-rebote
   }
-
-  // 2. LECTURA DEL BOTÓN DE LA PUERTA (SERVO)
-  bool lecturaActualPuerta = digitalRead(pinBotonPuerta);
-  if (lecturaActualPuerta == LOW && estadoAnteriorPuerta == HIGH) {
-    if ((tiempoActual - ultimoTiempoRebotePuerta) > tiempoRebote) {
-      puertaAbierta = !puertaAbierta;
-
-      if (puertaAbierta) {
-        servoPuerta.write(180);
-        digitalWrite(pinLedEstado, HIGH); 
-        tiempoApertura = tiempoActual;    
-        Serial.println("Puerta ABIERTA");
-      } else {
-        servoPuerta.write(0);
-        digitalWrite(pinLedEstado, LOW);   
-        digitalWrite(pinLedAlarma, LOW);   
-        alarmaActivada = false;
-        Serial.println("Puerta CERRADA");
-      }
-      actualizarMotor();
-      ultimoTiempoRebotePuerta = tiempoActual;
-    }
-  }
-  estadoAnteriorPuerta = lecturaActualPuerta; 
-
-  // 3. LECTURA DEL BOTÓN DEL MOTOR (MANUAL)
-  bool lecturaActualMotor = digitalRead(pinBotonMotor);
   
-  if (lecturaActualMotor == LOW && estadoAnteriorMotor == HIGH) {
-    if ((tiempoActual - ultimoTiempoReboteMotor) > tiempoRebote) {
-      if (!puertaAbierta) {
-        estadoDeseadoMotor = !estadoDeseadoMotor;
-        Serial.println(estadoDeseadoMotor ? "Motor MANUAL: ON" : "Motor MANUAL: OFF");
-        actualizarMotor();
-      } else {
-        Serial.println("Bloqueado: Puerta abierta.");
-      }
-      ultimoTiempoReboteMotor = tiempoActual;
+  // Si se presiona Enfriar
+  if (btnEnfriarActual == LOW && estadoBtnEnfriarAnterior == HIGH) {
+    if (modoActual == MANUAL_ENFRIAR) modoActual = AUTO; // Alternar
+    else {
+      modoActual = MANUAL_ENFRIAR;
+      tiempoInicioEnfriamiento = millis(); // Iniciar cronómetro
     }
+    errorEnfriamiento = false;
+    delay(200); 
   }
-  estadoAnteriorMotor = lecturaActualMotor; 
 
-  // 4. TEMPORIZADOR DE ALARMA DE PUERTA
-  if (puertaAbierta && !alarmaActivada) {
-    if ((tiempoActual - tiempoApertura) >= tiempoPrudente) {
-      digitalWrite(pinLedAlarma, HIGH);
-      alarmaActivada = true;
-      Serial.println("Puerta abierta. Sistemas Suspendidos");
+  estadoBtnCalentarAnterior = btnCalentarActual;
+  estadoBtnEnfriarAnterior = btnEnfriarActual;
+
+
+  // 3. LÓGICA DE ALARMAS DE TEMPERATURA
+  // Apagar alarmas por defecto
+  digitalWrite(ledBaja, LOW);
+  digitalWrite(ledAltaError, LOW);
+  digitalWrite(pinBuzzer, LOW);
+
+  if (t < 36.0) {
+    digitalWrite(ledBaja, HIGH); // Alarma Temp Baja
+  } 
+  else if (t > 37.5) {
+    digitalWrite(ledAltaError, HIGH); // Alarma Temp Alta
+    digitalWrite(pinBuzzer, HIGH);
+    
+    // SEGURIDAD: Apagado de emergencia si está en modo calentador y sobrepasa límite crítico
+    if (modoActual == MANUAL_CALENTAR && t > 38.5) {
+      modoActual = AUTO; 
     }
   }
+
+  // 4. LÓGICA DE TIMEOUT DE ENFRIAMIENTO
+  if (modoActual == MANUAL_ENFRIAR) {
+    if ((millis() - tiempoInicioEnfriamiento > TIMEOUT_ENFRIAMIENTO) && (t > 37.0)) {
+      errorEnfriamiento = true; // Pasaron 2 mins y no bajó la temperatura
+    }
+  }
+
+  // Activar LED y Buzzer si hay error de enfriamiento
+  if (errorEnfriamiento) {
+    digitalWrite(ledAltaError, HIGH);
+    digitalWrite(pinBuzzer, HIGH);
+  }
+
+  // 5. EJECUCIÓN DE ESTADOS
+  switch (modoActual) {
+    case AUTO:
+      digitalWrite(ledManual, LOW);
+      puertaServo.write(1); // Puerta cerrada
+      
+      // Lógica automática básica
+      if (t < 36.0) {
+        digitalWrite(pinFoco, HIGH);
+        ledcWrite(canalMotor, 0);
+      } else if (t > 37.5) {
+        digitalWrite(pinFoco, LOW);
+        ledcWrite(canalMotor, limitePWM);
+      } else {
+        digitalWrite(pinFoco, LOW);
+        ledcWrite(canalMotor, 0);
+      }
+      break;
+
+    case MANUAL_CALENTAR:
+      digitalWrite(ledManual, HIGH);
+      puertaServo.write(90);
+      digitalWrite(pinFoco, HIGH);
+      ledcWrite(canalMotor, 0);
+      break;
+
+    case MANUAL_ENFRIAR:
+      digitalWrite(ledManual, HIGH);
+      puertaServo.write(1);
+      digitalWrite(pinFoco, LOW);
+      ledcWrite(canalMotor, limitePWM);
+      break;
+  }
+
+  delay(100); // Pequeña pausa para estabilidad
 }
+  

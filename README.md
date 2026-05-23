@@ -9,7 +9,12 @@ Funcionamiento de la parte encargada del control ambiental dentro de la maquina
 * 2x Botones
 * 3x LEDs
 * 4x Resistencias de 220Ω
-* 
+* Foco Cernamico
+* 2 borneras
+* 1 bateria 9v
+* Motor DC
+* Sensor AHTX0
+  
 ## Dependencias y Librerías
 1.  **Gestor de Tarjetas ESP32** por Espressif Systems (v2.0.14 o superior).
 2.  **ESP32Servo** por Kevin Harrington, John K. Bennett (v3.0.5 o superior).
